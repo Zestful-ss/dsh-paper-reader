@@ -1317,6 +1317,9 @@ $('status').onclick = () => $('pdf-path').click();
 
 let current = null;        // { topic, name }
 let currentHasTranscript = null; // null=元信息未回；false=未转录（顶栏显示手动「转录」入口）
+let currentPdfVersion = null; // 当前源 PDF 的版本指纹（mtime+size）；轮询发现外部改动
+let pdfWatchBusy = false;     // 版本探针/重新加载在飞，防重入
+let pdfWatchFailedVersion = null; // 自动重载失败的版本：不每拍重试，等下一次改动/手动打开
 let zhState = { zh: false, dual: false, busy: false, activeId: null };
 // null = 跟随服务端当前版本；vN = 只预览历史版本，不改变 activeId。
 let selectedVersion = null;
@@ -1462,8 +1465,9 @@ for (const pane of [$('pdf-pane'), $('pdf-pane-zh')]) {
 function pdfUrl(variant) {
   const q = `topic=${encodeURIComponent(current.topic)}&name=${encodeURIComponent(current.name)}`;
   const version = variant ? (selectedVersion || zhState.activeId || '') : '';
-  // 不带 t=Date.now()：/api/pdf 的 ETag 含版本指针 + mtime+size；切换版本也不会 304 错用旧文档。
-  return `${PR_API_BASE}/pdf?${q}${variant ? '&variant=' + variant : ''}${version ? '&version=' + encodeURIComponent(version) : ''}`;
+  // v 取源 PDF 的版本指纹（mtime+size）：外部改写后自动重载时 URL 也随之变化，不依赖浏览器/中间层缓存判定。
+  const rev = currentPdfVersion ? `&v=${encodeURIComponent(currentPdfVersion)}` : '';
+  return `${PR_API_BASE}/pdf?${q}${variant ? '&variant=' + variant : ''}${version ? '&version=' + encodeURIComponent(version) : ''}${rev}`;
 }
 
 function syncTranscribeButton() {
@@ -1483,6 +1487,8 @@ async function openPaper(topic, name, opts = {}) {
   // P2：打开/切换文献后先留出静默窗，别让译文预取在这段里挤进来
   preloadNotBefore = Date.now() + PRELOAD_GRACE_MS;
   currentHasTranscript = null;
+  currentPdfVersion = null;
+  pdfWatchFailedVersion = null;
   syncTranscribeButton();
   globalThis.dprDesk?.reset();
   askPop.style.display = 'none';
@@ -1513,6 +1519,7 @@ async function openPaper(topic, name, opts = {}) {
   const q = `topic=${encodeURIComponent(topic)}&name=${encodeURIComponent(name)}`;
   const meta = await api('/paper?' + q);
   currentHasTranscript = Boolean(meta.hasTranscript);
+  currentPdfVersion = typeof meta.pdfVersion === 'string' ? meta.pdfVersion : null;
   statusMeta = meta.hasTranscript ? name : `${name} · 未转录`;
   $('status').textContent = statusMeta;
   // 文件路径：不再占顶栏一行——挂在 #status 的 title（悬停可见）+ 点击 #status 复制；
@@ -1587,6 +1594,54 @@ async function openPaper(topic, name, opts = {}) {
   syncTranscribeButton();
   schedulePreload();
 }
+
+/* ================= 源 PDF 外部更新 → 自动重载 =================
+   阅读器 iframe 常驻（不随论文切换重建），原本只有切换文献/整页重开才会重新取 PDF：
+   外部改了同名 PDF 后，屏幕上会一直是旧版。每拍只问轻量版本探针（服务端仅 stat），
+   发现 mtime+size 变了就保住当前精确阅读位置，原地走 openPaper 重新载入新文件。 */
+const PDF_WATCH_MS = 2000;
+async function checkCurrentPdfVersion() {
+  if (!current || openingPaper || pdfWatchBusy || document.visibilityState === 'hidden') return;
+  const topic = current.topic, name = current.name;
+  if (!topic || !name) return;
+  pdfWatchBusy = true;
+  try {
+    const meta = await api(`/paper/version?topic=${encodeURIComponent(topic)}&name=${encodeURIComponent(name)}`);
+    const next = meta && typeof meta.pdfVersion === 'string' ? meta.pdfVersion : null;
+    // 请求在飞期间用户可能已切走/开始另一次打开：只认同一个目标。
+    if (!next || !current || current.topic !== topic || current.name !== name || openingPaper) return;
+    if (currentPdfVersion === null) { currentPdfVersion = next; return; } // 首次基线不触发重载
+    if (next === currentPdfVersion || next === pdfWatchFailedVersion) return;
+    // 把此刻的页内位置写成续读存档：openPaper 的 resume 路径会精确回到这里（含页内比例）。
+    if (pdfDoc) {
+      const live = livePos();
+      const p = Math.min(Math.max(1, live.p), pdfDoc.numPages);
+      try {
+        localStorage.setItem(posKey(topic, name), JSON.stringify({ p, r: live.r, d: p, n: pdfDoc.numPages, u: Date.now() }));
+      } catch { /* 隐私模式：照常重载，只可能回到上次存档位置 */ }
+    }
+    pdfWatchBusy = false; // openPaper 自己置 openingPaper；其执行期间轮询会跳过
+    try {
+      await openPaper(topic, name);
+      if (current && current.topic === topic && current.name === name) {
+        schedulePosSave(); // 让侧栏尽快拿到新版页数/进度
+        toast('检测到 PDF 已更新，已重新加载', 3000);
+      }
+    } catch (err) {
+      pdfWatchFailedVersion = next;
+      if (current && current.topic === topic && current.name === name) {
+        openingPaper = false;
+        syncTranscribeButton();
+        setAskScopeMode(askScopeMode());
+        toast('PDF 已更新，但自动重新加载失败：' + (err && err.message ? err.message : err), 6500);
+      }
+    }
+  } catch { /* 探针失败（保存中/暂时不可读）：下一拍再查，不打扰阅读 */ }
+  finally { pdfWatchBusy = false; }
+}
+setInterval(() => { void checkCurrentPdfVersion(); }, PDF_WATCH_MS);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void checkCurrentPdfVersion(); });
+window.addEventListener('focus', () => { void checkCurrentPdfVersion(); });
 
 /* ================= 下载/导出 ================= */
 // 下载当前正在看的那个版本（原文/纯中文/中英对照）——导出译文的主要入口

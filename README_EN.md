@@ -59,6 +59,8 @@ Open a paper and choose **视图 → 中文** (View → Chinese). On first use, 
 
 **Focus mode** expands the reader. Jump through the outline or page bookmarks, change the zoom or fit the page to the window width. Press Esc to exit. Long PDFs render on demand. Dark mode can follow dsh, and you can turn off PDF color inversion when checking figures.
 
+**Live reload after you revise the PDF.** Recompile or replace a same-named PDF in another tool without closing dsh: an open reader detects the change in about two seconds, reloads the new version in place and keeps your current page and position. Transcript caches record the source PDF they were generated from; when that source changes, reading, questions and search automatically re-transcribe instead of serving the old draft. Generated translations are not re-translated automatically—start a new translation version; existing notes and highlights may shift after re-transcription.
+
 ## Organize papers by topic
 
 - **File papers as you go.** Start with a reading queue and create nested topics such as Natural Language Processing → Long Context. You can **drag a paper onto another topic** to move its translations, notes and highlights with it. Past chats stay linked to the original location. Use the Move to menu for an entire topic.

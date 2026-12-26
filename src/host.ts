@@ -1789,10 +1789,23 @@ export function registerRoutes(ctx: Context, config: PluginConfig) {
         name: ref.name,
         pdfPath: physical,
         pdfBytes: st.size,
+        pdfVersion: `${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}`,
         hasTranscript: t !== null,
         chars: t?.text.length ?? 0,
         hasPageIndex: (t?.pages?.length ?? 0) > 0,
         pageCount: t?.pageCount || null,
+      })
+      return
+    }
+
+    // 轻量版本探针：阅读器轮询它判断磁盘上的 PDF 是否已更新（只 stat，不读正文/转录）。
+    if (sub === '/api/paper/version' && req.method === 'GET') {
+      const ref = locate(url)
+      const physical = await ensurePaperPdf(ref)
+      const st = await stat(physical)
+      json(res, 200, {
+        pdfVersion: `${Math.trunc(st.mtimeMs).toString(36)}-${st.size.toString(36)}`,
+        pdfBytes: st.size,
       })
       return
     }

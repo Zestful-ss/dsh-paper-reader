@@ -41,7 +41,7 @@ src/
   index.ts      Cordis 壳：inject tools；webServer 等服务就绪后挂路由
   tools.ts      5 个 agent 工具：list_papers / transcribe_pdf / search_paper / study_progress / study_update
                 search_paper 通过 dsh output.presentationMeta 提供 dprSearch（论文标识和实际命中页码），不重复记录检索正文与地址
-  host.ts       webServer 路由（/paper-reader/*），connection.requestRejection 鉴权；
+  host.ts       webServer 路由（/paper-reader/*），connection.requestRejection 鉴权；/api/paper/version 仅 stat 源 PDF，供已打开的阅读器轮询改稿并自动重载；
                 sessionController.create/prompt + follow SSE 桥（论文入口不默认套用 preset）
   library.ts    纯函数：文献库目录约定与解析（.txt/.pages.json/.transcript.json/.mineru.* 产物路径）
   storage-config.ts 纯函数：存储目录（设置页 > profile dataDir > 环境变量 > 默认，同步解析带 mtime 缓存）、目标校验（根/系统目录/用户目录或其上级一律拒）、
@@ -52,7 +52,7 @@ src/
   migrate.ts    纯函数：旧平铺布局 → 按论文分文件夹迁移（干跑报告/先复制后删/幂等可复跑/按日志回滚；CLI 默认 dry-run、退出码契约、坏日志逐行显式报错）
   theme-config.ts 纯函数：PDF 深色模式配置（follow/off/light/dark + 四档强度 + brightness/contrast 滑杆，0600）
   scope.ts      纯函数：按范围提问（专题子树展开，正文+命中预算 40k 逐篇 coverage、同名 omitted-duplicate、cutToCodePoint re-export）
-  transcribe.ts 纯函数：pdf.js 提取 + 页码偏移表 + MinerU 后端选择与缓存来源语义
+  transcribe.ts 纯函数：pdf.js 提取 + 页码偏移表 + MinerU 后端选择与缓存来源语义；`.transcript.json` 记录源 PDF 指纹（bytes + mtimeMs），源文件变化后读取/转录自动失效，无指纹旧缓存按 mtime 兼容
   mineru.ts     纯函数：MinerU 客户端（本地 /tasks 轮询；mineru.net v4 云端 + 最小 ZIP 读取器）
   mineru-config.ts / embed-config.ts / translate-config.ts / typesafe-config.ts 纯函数：各端点配置读写（0600）+ 预检；翻译空配置默认跟随 Harness，显式 file/profile 为翻译专用覆盖
   citations.ts  仅给论文会话追加检索和引用规则（systemPrompt 可选服务）。按页切分、选取短引文，search_paper 返回〔引文 N〕和可选原句，N 为片段编号。presentationMeta 标识论文及片段到页号的映射；工具不给模型提供本机阅读器网址。没有可靠索引时只检索，不猜页码
@@ -79,7 +79,7 @@ src/
 cordis.patch.yml      bundle 声明插件本体 + 可选「论文伴读」agent preset（dsh-agent-preset；persona 完整提示词 + compaction）
 reader/evidence.js  伴读引用只带 page 和可选 q，不带 doc，跟随点击时的语言。原文唯一匹配，译文按版本段落对核验，旧译文按同栏位置和数字、术语、子图编号或相邻句估计，长引文还可按首行缩进和多处标点位置估计并明示。无 q 的同篇链接在本地比对图表编号、明确引语、数值和单位或两处措辞，尽量定位完整句子。回答正文不写入链接、存档或提交服务端。无法核对时只跳页或近似位置，临时色带与用户标注隔离
 reader/desk.js + desk.css 目录和页书签、同篇返回/前进、标注停靠与 Markdown 导出（页链接带 doc 指定标注所在语言，不改视图偏好）。host 仅对白名单文件提供静态路由。专注时通过 dpr:focus 请求宿主临时展开当前 iframe
-reader/index.html      阅读器页面（pdf.js，独立于 React 宿主，iframe 承载）；按篇记住阅读位置 `dpr.page.<专题>/<论文名>`
+  reader/index.html      阅读器页面（pdf.js，独立于 React 宿主，iframe 承载）；按篇记住阅读位置 `dpr.page.<专题>/<论文名>`；约 2s 轮询源 PDF 版本（前台/获焦即时），变化时保留页内位置原地重开
                       专注阅读保留翻页、缩放、适宽、笔记和退出按钮，不得隐藏翻译进度或取消入口。Windows 桌面壳用 dprReaderBounds 给原生标题栏留位。适宽与手动缩放共用 clampZoom（10%–300%）。
                       划词只显示工具栏，不聚焦输入框或预填问题。点「提问」才显示引用、范围和输入框，公式引用继续沿用原入口。翻页控件在顶栏，不遮盖 PDF 正文。
                       划词高亮：气泡 `#ask-hl-row` 四个色点 → `/api/highlights` 落 `<论文>.highlights.json`；色带 `.hlLayer/.hl-band` 跟着笔记的时机铺（notePaintPageDiv 开头调 hlPaintPageDiv）；

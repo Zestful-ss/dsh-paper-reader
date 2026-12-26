@@ -1,7 +1,7 @@
 // transcribe.ts — PDF 转录（纯函数，不依赖 Cordis）。
 //
 // 三级策略：
-//  1. 缓存：.txt 已存在直接复用（来源由 .transcript.json 标记；缺失 = legacy，等价 pdfjs）
+//  1. 缓存：.txt 存在、来源匹配且源 PDF 指纹未变时复用（来源/指纹由 .transcript.json 标记；缺失 = legacy，等价 pdfjs）
 //  2. 快路径：pdfjs-dist（pdf.js）本地提取文本层（文本型 PDF 毫秒级，纯 Node，无需 Python）
 //  3. MinerU 后端：本地 legacy API / mineru.net v4 云端（扫描件/OCR 兜底，见 mineru.ts）
 //
@@ -9,7 +9,7 @@
 // 与 MinerU 富产物 .mineru.md/.mineru.json（Markdown + content_list，供人工核对）。
 
 import { readFile, writeFile, rename, rm } from 'node:fs/promises'
-import { statSync } from 'node:fs'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { refPdfFile, type PaperRef } from './library.ts'
 import { parseCloudMineru, parseLocalMineru, MineruError, type MineruParseResult } from './mineru.ts'
@@ -55,6 +55,46 @@ export class ScannedPdfError extends Error {}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+/** 源 PDF 指纹（字节数 + mtime 毫秒）：这份转录由哪一版 PDF 生成。 */
+interface PdfSignature {
+  bytes: number
+  mtimeMs: number
+}
+/**
+ * 只 stat，不读全文；与 /api/pdf 的 ETag 同源。
+ * 读不到 PDF（引用模式离线）或文件不是有效 PDF（保存中/零字节占位）返回 null，不据此判失效。
+ */
+function pdfSignature(ref: PaperRef): PdfSignature | null {
+  try {
+    const path = refPdfFile(ref)
+    const st = statSync(path)
+    if (st.size < 5) return null
+    // 仅检查文件头 1KB（PDF 规范允许头部前有少量字节），不读全文、不解析对象。
+    let fd: number | undefined
+    try {
+      fd = openSync(path, 'r')
+      const head = Buffer.alloc(Math.min(st.size, 1024))
+      const n = readSync(fd, head, 0, head.length, 0)
+      if (!head.toString('latin1', 0, n).includes('%PDF-')) return null
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+    }
+    return { bytes: st.size, mtimeMs: Math.trunc(st.mtimeMs) }
+  } catch {
+    return null
+  }
+}
+function sameSignature(a: PdfSignature, b: PdfSignature): boolean {
+  return a.bytes === b.bytes && a.mtimeMs === b.mtimeMs
+}
+function fileMtimeMs(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs
+  } catch {
+    return null
+  }
 }
 
 // ---- 以下为 PyMuPDF 版清洗规则的逐条 TS 移植 ----
@@ -224,6 +264,8 @@ interface CachedTranscript {
   backend: string | null
   /** .transcript.json.text.bytes 与 .txt 实际大小不一致 → 判定损坏（§7.5.3） */
   corrupted: boolean
+  /** 源 PDF 已与生成缓存时不同（或比旧缓存更新）→ 缓存过期，不得复用 */
+  stale: boolean
 }
 
 /** 读现有缓存 + 来源标记；txt 缺失返回 null。 */
@@ -238,6 +280,8 @@ async function readCached(ref: PaperRef): Promise<CachedTranscript | null> {
   let producer: Producer = 'legacy'
   let backend: string | null = null
   let corrupted = false
+  let recordedPdf: PdfSignature | null = null
+  let createdAt: string | null = null
   try {
     const raw = JSON.parse(await readFile(ref.transcriptPath, 'utf8')) as unknown
     if (isRecord(raw)) {
@@ -250,9 +294,33 @@ async function readCached(ref: PaperRef): Promise<CachedTranscript | null> {
       }
       const tb = isRecord(raw['text']) ? raw['text']['bytes'] : undefined
       if (typeof tb === 'number' && tb !== Buffer.byteLength(text, 'utf8')) corrupted = true
+      const pdf = raw['pdf']
+      if (isRecord(pdf) && typeof pdf['bytes'] === 'number' && typeof pdf['mtimeMs'] === 'number') {
+        recordedPdf = { bytes: pdf['bytes'], mtimeMs: pdf['mtimeMs'] }
+      }
+      if (typeof raw['createdAt'] === 'string') createdAt = raw['createdAt']
     }
   } catch { /* transcript.json 缺失/损坏 → legacy，不判损坏 */ }
-  return { text, pages, pageCount, producer, backend, corrupted }
+  const currentPdf = pdfSignature(ref)
+  let stale = false
+  if (currentPdf) {
+    if (recordedPdf) {
+      // 新缓存：与生成它的那一版 PDF 逐字段比对（修改时间或大小任一变化都判过期）。
+      stale = !sameSignature(recordedPdf, currentPdf)
+    } else {
+      // 兼容旧缓存（无 pdf 指纹）：PDF 比缓存产物更新 ⇒ 旧缓存已过期。
+      // 保留源 PDF 更旧（正常旧缓存/手工放置的 .txt）的命中；下次转录会写入指纹。
+      const metaMtime = fileMtimeMs(ref.transcriptPath)
+      const txtMtime = fileMtimeMs(ref.txtPath)
+      const cacheMtime = metaMtime === null ? txtMtime : txtMtime === null ? metaMtime : Math.max(metaMtime, txtMtime)
+      if (cacheMtime !== null) stale = currentPdf.mtimeMs > cacheMtime
+      else if (createdAt) {
+        const createdMs = Date.parse(createdAt)
+        if (Number.isFinite(createdMs)) stale = currentPdf.mtimeMs > createdMs
+      }
+    }
+  }
+  return { text, pages, pageCount, producer, backend, corrupted, stale }
 }
 
 /**
@@ -273,7 +341,8 @@ export async function transcribePaper(
   if (!force) {
     const cached = await readCached(ref)
     // 沿用 v1.2.0 的「缓存有效」门槛（.txt 字节数 > 1000）：过短的缓存视为无效，重新解析。
-    const valid = cached !== null && !cached.corrupted && Buffer.byteLength(cached.text, 'utf8') > 1000
+    // 源 PDF 已更新（stale）⇒ 缓存不再有效，自动重转录。
+    const valid = cached !== null && !cached.corrupted && !cached.stale && Buffer.byteLength(cached.text, 'utf8') > 1000
     if (valid) {
       const hit = source === 'auto' ? true : producerMatches(targetProducer, cached!.producer)
       if (hit) {
@@ -302,13 +371,15 @@ export async function transcribePaper(
   }
 
   // 重新解析
+  // 记下**提取开始前**的源指纹：提取途中 PDF 再被改动时，落盘元数据仍指旧版，下一次读取会自动重转录。
+  const signature = pdfSignature(ref)
   if (targetProducer === 'pdfjs') {
-    return await parseAndStorePdfjs(ref, mineru)
+    return await parseAndStorePdfjs(ref, mineru, signature)
   }
   if (targetProducer === 'mineru-local') {
-    return await parseAndStoreMineru(ref, 'mineru-local', mineru.config)
+    return await parseAndStoreMineru(ref, 'mineru-local', mineru.config, signature)
   }
-  return await parseAndStoreMineru(ref, 'mineru-cloud', mineru.config)
+  return await parseAndStoreMineru(ref, 'mineru-cloud', mineru.config, signature)
 }
 
 /** 本地提取（不落盘）。文本过少抛 ShortTextError，供上层做 MinerU 兜底。 */
@@ -346,12 +417,12 @@ async function atomicWrite(path: string, content: string): Promise<void> {
 }
 
 /** pdfjs 提取并落盘（.txt + .pages.json + .transcript.json），并清理 MinerU 富产物。 */
-async function parseAndStorePdfjs(ref: PaperRef, mineru: ResolvedMineru): Promise<Transcript> {
+async function parseAndStorePdfjs(ref: PaperRef, mineru: ResolvedMineru, signature: PdfSignature | null): Promise<Transcript> {
   try {
     const t = await extractLocal(refPdfFile(ref))
     await writeFile(ref.txtPath, t.text, 'utf8')
     await writeFile(ref.pagesPath, JSON.stringify({ pageCount: t.pageCount, pages: t.pages }, null, 2), 'utf8')
-    await writeFile(ref.transcriptPath, JSON.stringify(pdfjsTranscriptMeta(t), null, 2), 'utf8')
+    await writeFile(ref.transcriptPath, JSON.stringify(pdfjsTranscriptMeta(t, signature), null, 2), 'utf8')
     // 非 MinerU 来源重写成功后删除 MinerU 富产物（避免富产物与文本不同源，AC-C9）
     await rm(ref.mineruMdPath, { force: true })
     await rm(ref.mineruJsonPath, { force: true })
@@ -361,7 +432,7 @@ async function parseAndStorePdfjs(ref: PaperRef, mineru: ResolvedMineru): Promis
     if (err instanceof ShortTextError && mineru.config.mode !== 'off') {
       const fallback: Producer = mineru.config.mode === 'cloud' ? 'mineru-cloud' : 'mineru-local'
       try {
-        return await parseAndStoreMineru(ref, fallback, mineru.config)
+        return await parseAndStoreMineru(ref, fallback, mineru.config, signature)
       } catch (mineruErr) {
         // MinerU 兜底也失败：报扫描件错误 + MinerU 指引，不静默吞掉
         throw new ShortTextError(`${err.message}（已尝试 MinerU 兜底也失败：${mineruErr instanceof Error ? mineruErr.message : String(mineruErr)}）`)
@@ -375,7 +446,7 @@ async function parseAndStorePdfjs(ref: PaperRef, mineru: ResolvedMineru): Promis
 }
 
 /** MinerU 解析并落盘（§7.3/§7.5：先写富产物，最后写 .transcript.json 提交标记）。 */
-async function parseAndStoreMineru(ref: PaperRef, producer: 'mineru-local' | 'mineru-cloud', cfg: MineruConfig): Promise<Transcript> {
+async function parseAndStoreMineru(ref: PaperRef, producer: 'mineru-local' | 'mineru-cloud', cfg: MineruConfig, signature: PdfSignature | null): Promise<Transcript> {
   const pdfBytes = new Uint8Array(await readFile(refPdfFile(ref)))
   const fileName = ref.name + '.pdf'
   const result: MineruParseResult = producer === 'mineru-local'
@@ -429,7 +500,7 @@ async function parseAndStoreMineru(ref: PaperRef, producer: 'mineru-local' | 'mi
   await atomicWrite(ref.mineruJsonPath, JSON.stringify(mineruJsonPayload(producer, meta, projection, blocks, createdAt), null, 2))
   await atomicWrite(ref.pagesPath, JSON.stringify({ pageCount: projection.pageCount, pages: projection.pages }, null, 2))
   await atomicWrite(ref.txtPath, text)
-  await atomicWrite(ref.transcriptPath, JSON.stringify(mineruTranscriptMeta(producer, meta, text, projection, warnings, createdAt), null, 2))
+  await atomicWrite(ref.transcriptPath, JSON.stringify(mineruTranscriptMeta(producer, meta, text, projection, warnings, createdAt, signature), null, 2))
 
   const backend = producer === 'mineru-local' ? (meta.backend ?? null) : (meta.modelVersion ?? null)
   return {
@@ -443,11 +514,12 @@ async function parseAndStoreMineru(ref: PaperRef, producer: 'mineru-local' | 'mi
   }
 }
 
-function pdfjsTranscriptMeta(t: Transcript): Record<string, unknown> {
+function pdfjsTranscriptMeta(t: Transcript, signature: PdfSignature | null): Record<string, unknown> {
   return {
     v: 1,
     producer: 'pdfjs',
     createdAt: new Date().toISOString(),
+    ...(signature ? { pdf: signature } : {}),
     text: { bytes: Buffer.byteLength(t.text, 'utf8'), chars: t.chars, pageCount: t.pageCount },
   }
 }
@@ -459,6 +531,7 @@ function mineruTranscriptMeta(
   projection: MineruParseResult['projection'],
   warnings: string[],
   createdAt: string,
+  signature: PdfSignature | null,
 ): Record<string, unknown> {
   const engine = producer === 'mineru-local'
     ? {
@@ -484,6 +557,7 @@ function mineruTranscriptMeta(
     v: 1,
     producer,
     createdAt,
+    ...(signature ? { pdf: signature } : {}),
     text: { bytes: Buffer.byteLength(text, 'utf8'), chars: text.length, pageCount: projection.pageCount },
     engine,
     warnings,
@@ -542,11 +616,12 @@ export async function readPages(ref: PaperRef): Promise<PageSpan[] | null> {
   return (await readPageIndex(ref)).pages
 }
 
-/** 读转录文本（不触发转录）；无缓存返回 null。 */
+/** 读转录文本（不触发转录）；无缓存或缓存已过期/损坏返回 null。 */
 export async function readTranscript(ref: PaperRef): Promise<{ text: string; pages: PageSpan[] | null; pageCount: number } | null> {
   try {
-    const text = await readFile(ref.txtPath, 'utf8')
-    return { text, ...await readPageIndex(ref) }
+    const cached = await readCached(ref)
+    if (!cached || cached.corrupted || cached.stale) return null
+    return { text: cached.text, pages: cached.pages, pageCount: cached.pageCount }
   } catch {
     return null
   }
